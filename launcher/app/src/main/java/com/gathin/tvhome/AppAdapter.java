@@ -202,6 +202,8 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
     private final Set<String> libraryPreload;
     private final boolean animations;
     private final boolean advancedEffects;
+    private final boolean dockMagnification;
+    private int focusedDockPos = -1;
     private final boolean showLibrary;
     /** Packages with a leanback entry at the last reload(): their tiles launch with the leanback category. */
     private Set<String> leanbackPackages = new HashSet<>();
@@ -232,6 +234,7 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         this.libraryPreload = new HashSet<>(cfg.libraryApps);
         this.animations = cfg.animations;
         this.advancedEffects = cfg.animations && cfg.advancedEffects;
+        this.dockMagnification = cfg.animations && cfg.dockRow && cfg.dockMagnification;
         this.showHomeSettings = cfg.showHomeSettingsShortcut;
         this.showLibrary = LibraryApps.showPill(cfg.appLibrary, cfg.libraryButton, cfg.showLibraryPill);
         this.reducedMotion = cfg.reducedMotion;
@@ -452,7 +455,8 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             View label = v.findViewById(R.id.label);
             label.setPadding(label.getPaddingLeft(), label.getPaddingTop(), label.getPaddingRight(), Math.round(4f * density));
         }
-        return new Holder(v, listener, animations, advancedEffects, reducedMotion, restNameAlpha, focusOvershoot);
+        return new Holder(v, listener, animations, advancedEffects, reducedMotion, restNameAlpha, focusOvershoot,
+                dockMagnification);
     }
 
     @Override
@@ -481,13 +485,29 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         h.name.setVisibility(dockKind && restNameAlpha == 0f ? View.INVISIBLE : View.VISIBLE);
         h.inDock = dockKind;
         boolean focused = h.card.isFocused();   // a rebind after reload() can hit the focused tile
+        float density = ctx.getResources().getDisplayMetrics().density;
         h.name.setAlpha(focused ? 1f : restNameAlpha);
-        h.card.setScaleX(focused && animations ? focusScale() : 1f);
-        h.card.setScaleY(focused && animations ? focusScale() : 1f);
-        h.card.setTranslationY(focused && advancedEffects && !dockKind ? -4f * ctx.getResources().getDisplayMetrics().density : 0f);
-        h.card.setTranslationZ(focused && advancedEffects ? 8f * ctx.getResources().getDisplayMetrics().density : 0f);
-        h.banner.setScaleX(focused && advancedEffects ? 1.035f : 1f);
-        h.banner.setScaleY(focused && advancedEffects ? 1.035f : 1f);
+        if (dockMagnification && dockKind) {
+            int waveFocus = focused ? position : focusedDockPos;
+            float waveScale = DockMagnification.scaleFor(position, waveFocus);
+            h.card.setScaleX(waveScale);
+            h.card.setScaleY(waveScale);
+            h.card.setTranslationX(DockMagnification.shiftDpFor(position, waveFocus) * density);
+            h.card.setTranslationY(DockMagnification.liftDpFor(position, waveFocus) * density);
+            h.card.setTranslationZ(0f);
+            h.itemView.setTranslationZ(DockMagnification.zDpFor(position, waveFocus) * density);
+            h.banner.setScaleX(1f);
+            h.banner.setScaleY(1f);
+        } else {
+            h.card.setScaleX(focused && animations ? focusScale() : 1f);
+            h.card.setScaleY(focused && animations ? focusScale() : 1f);
+            h.card.setTranslationX(0f);
+            h.card.setTranslationY(focused && advancedEffects && !dockKind ? -4f * density : 0f);
+            h.card.setTranslationZ(focused && advancedEffects ? 8f * density : 0f);
+            h.itemView.setTranslationZ(0f);
+            h.banner.setScaleX(focused && advancedEffects ? 1.035f : 1f);
+            h.banner.setScaleY(focused && advancedEffects ? 1.035f : 1f);
+        }
         // A fully opaque banner covers the whole card (centerCrop), so the card's own fill under it is drawn for
         // nothing on every frame; keep it under banners with transparent parts and under icon tiles.
         h.card.setBackground(e.banner != null && e.banner.getOpacity() == PixelFormat.OPAQUE ? null : h.cardBackground);
@@ -678,6 +698,58 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
     float focusScale() {
         return !animations ? 1f : advancedEffects ? 1.12f : 1.10f;
+    }
+
+    float focusScaleAt(int position) {
+        if (dockMagnification && DockSlots.inDockRow(dockRow, singleRow, position, dockSize)) {
+            return DockMagnification.FOCUS_SCALE;
+        }
+        return focusScale();
+    }
+
+    float focusLiftPx(int position, float density) {
+        boolean inDock = DockSlots.inDockRow(dockRow, singleRow, position, dockSize);
+        if (dockMagnification && inDock) return DockMagnification.FOCUS_LIFT_DP * density;
+        if (advancedEffects && !inDock) return 4f * density;
+        return 0f;
+    }
+
+    /** Animates every visible dock tile along the macOS magnification wave (pass -1 when focus leaves the dock). */
+    void updateDockWave(RecyclerView grid, int newFocusedDockPos) {
+        if (!dockMagnification || grid == null) return;
+        focusedDockPos = newFocusedDockPos;
+        float density = ctx.getResources().getDisplayMetrics().density;
+        for (int i = 0; i < grid.getChildCount(); i++) {
+            View child = grid.getChildAt(i);
+            RecyclerView.ViewHolder vh = grid.getChildViewHolder(child);
+            if (!(vh instanceof Holder)) continue;
+            Holder h = (Holder) vh;
+            int pos = h.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION || !DockSlots.inDockRow(dockRow, singleRow, pos, dockSize)) continue;
+            boolean isFocused = pos == focusedDockPos;
+            float scale = DockMagnification.scaleFor(pos, focusedDockPos);
+            float tx = DockMagnification.shiftDpFor(pos, focusedDockPos) * density;
+            float ty = DockMagnification.liftDpFor(pos, focusedDockPos) * density;
+            float z = DockMagnification.zDpFor(pos, focusedDockPos) * density;
+            h.itemView.setTranslationZ(z);
+            h.card.animate().cancel();
+            h.banner.animate().cancel();
+            h.banner.setScaleX(1f);
+            h.banner.setScaleY(1f);
+            if (reducedMotion) {
+                h.card.animate().scaleX(scale).scaleY(scale).translationX(tx).translationY(ty)
+                        .setDuration(isFocused ? Motion.REDUCED_MS : 60)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else {
+                h.card.animate().scaleX(scale).scaleY(scale).translationX(tx).translationY(ty)
+                        .setDuration(isFocused ? 230 : 190)
+                        .setInterpolator(isFocused && focusOvershoot
+                                ? new OvershootInterpolator(0.55f)
+                                : new DecelerateInterpolator(1.6f))
+                        .withLayer().start();
+            }
+        }
     }
 
     /** A vivid colour sampled from the app's banner (or icon), cached per entry; a card's accent when it set one. */
@@ -914,11 +986,13 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         /** Alpha of the name while the tile is not focused (always_show_names). */
         final float restNameAlpha;
         final boolean overshoot;
+        final boolean dockMagnification;
         /** A dock tile: it grows in place without advanced_effects' lift, which reads as off-centre in the band (#2135). */
         boolean inDock;
 
         Holder(View v, TileListener listener, boolean animations, boolean advancedEffects,
-               boolean reducedMotion, float restNameAlpha, boolean overshoot) {
+               boolean reducedMotion, float restNameAlpha, boolean overshoot,
+               boolean dockMagnification) {
             super(v);
             card = v.findViewById(R.id.card);
             cardBackground = card.getBackground();
@@ -931,6 +1005,7 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             this.reducedMotion = reducedMotion;
             this.restNameAlpha = restNameAlpha;
             this.overshoot = overshoot;
+            this.dockMagnification = dockMagnification;
 
             final float density = v.getResources().getDisplayMetrics().density;
             card.setOutlineProvider(new ViewOutlineProvider() {
@@ -951,6 +1026,22 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             });
 
             card.setOnFocusChangeListener((view, focused) -> {
+                if (dockMagnification && inDock) {
+                    name.animate().cancel();
+                    if (reducedMotion) {
+                        name.setAlpha(focused ? 1f : restNameAlpha);
+                        if (focused) name.setTranslationY(density * 4f);
+                    } else {
+                        name.animate().alpha(focused ? 1f : restNameAlpha)
+                                .translationY(focused ? density * 4f : -density * 6f)
+                                .setDuration(220).start();
+                    }
+                    int pos = getBindingAdapterPosition();
+                    if (focused && listener != null && pos != RecyclerView.NO_POSITION) {
+                        listener.onTileFocused(pos, view);
+                    }
+                    return;
+                }
                 view.animate().cancel();
                 banner.animate().cancel();
                 name.animate().cancel();
